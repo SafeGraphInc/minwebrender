@@ -1,6 +1,6 @@
 # Mirrors the pipeline in safegraph-agentic-research: build -> test -> push to
-# ECR, with `latest` published only from the default branch. Harness deploys the
-# Helm release from deploy/helm/.
+# ECR, with a develop-YYYY.MM.DD-<sha> tag published only from the default
+# branch. Harness deploys it from SafeGraphInc/helm-charts services/minwebrender.
 workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "external_pull_request_event"'
@@ -93,11 +93,8 @@ push_image:
     - apk add --no-cache aws-cli
   script:
     - aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
-    # develop-YYYY.MM.DD-<sha> is the only tag the Harness CalVer gate deploys
-    # (SafeGraphInc/helm-charts services/minwebrender). permanent-* and latest
-    # stay for the old inline release until cutover.
+    # develop-YYYY.MM.DD-<sha> is the tag the Harness CalVer gate deploys
+    # (SafeGraphInc/helm-charts services/minwebrender).
     - CALVER_TAG=develop-$(date -u +%Y.%m.%d)-$CI_COMMIT_SHORT_SHA
-    - docker build . -t $ECR_REPO:permanent-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG -t $ECR_REPO:latest -t $ECR_REPO:$CALVER_TAG
-    - docker push $ECR_REPO:permanent-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG
-    - docker push $ECR_REPO:latest
+    - docker build . -t $ECR_REPO:$CALVER_TAG
     - docker push $ECR_REPO:$CALVER_TAG
