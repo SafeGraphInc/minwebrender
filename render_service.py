@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 host = os.getenv("DOMAIN", "0.0.0.0:10000")
 
 # Concurrent Chromium pages per pod. Each page is ~50-80MB of RSS, so this is
-# the knob that sets the memory limit in deploy/helm/base.yaml. Scale
+# the knob that sets the memory limit in helm-charts services/minwebrender/base.yaml. Scale
 # throughput with replicas, not with this.
 # Concurrent pages per pod. Lowered from 6: the memory limit is sized on an
 # ~80Mi-per-page average, but the real distribution has a long tail, and the
