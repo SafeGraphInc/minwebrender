@@ -93,6 +93,11 @@ push_image:
     - apk add --no-cache aws-cli
   script:
     - aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
-    - docker build . -t $ECR_REPO:permanent-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG -t $ECR_REPO:latest
+    # develop-YYYY.MM.DD-<sha> is the only tag the Harness CalVer gate deploys
+    # (SafeGraphInc/helm-charts services/minwebrender). permanent-* and latest
+    # stay for the old inline release until cutover.
+    - CALVER_TAG=develop-$(date -u +%Y.%m.%d)-$CI_COMMIT_SHORT_SHA
+    - docker build . -t $ECR_REPO:permanent-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG -t $ECR_REPO:latest -t $ECR_REPO:$CALVER_TAG
     - docker push $ECR_REPO:permanent-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG
     - docker push $ECR_REPO:latest
+    - docker push $ECR_REPO:$CALVER_TAG
