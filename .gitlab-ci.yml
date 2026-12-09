@@ -19,79 +19,75 @@ variables:
   ECR_REPO: $ECR_REGISTRY/$SERVICE
   DOCKER_TLS_CERTDIR: ""
   DOCKER_HOST: tcp://public.ecr.aws-w6b6a9x1-docker:2375
-  DOCKER_CLI_EXPERIMENTAL: enabled
-  BUILDX_VERSION: v0.39.1
-  BUILDX_SHA256: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
-  BUILDKIT_IMAGE: moby/buildkit:v0.35.1
-  BINFMT_IMAGE: tonistiigi/binfmt:qemu-v8.0.4-33
 
 image: docker:19.03.12
 
-.install_buildx: &install_buildx
-  - apk add --no-cache aws-cli curl
-  - mkdir -p $HOME/.docker/cli-plugins
-  - curl -fsSL -o $HOME/.docker/cli-plugins/docker-buildx https://github.com/docker/buildx/releases/download/$BUILDX_VERSION/buildx-$BUILDX_VERSION.linux-amd64
-  - echo "$BUILDX_SHA256  $HOME/.docker/cli-plugins/docker-buildx" | sha256sum -c -
-  - chmod +x $HOME/.docker/cli-plugins/docker-buildx
+# Each architecture builds and tests natively on its own runner. The arm64
+# runner has no 19.03 dind image, so it uses the one galaxy runs there.
+.amd64:
+  services:
+    - public.ecr.aws/w6b6a9x1/docker:19.03.12-dind
 
-# QEMU 8.1+ segfaults in bullseye arm64's ldconfig (qemu#2377). Replace the
-# host kernel's handler, which may be another job's newer QEMU.
-.register_qemu: &register_qemu
-  - docker run --rm --privileged $BINFMT_IMAGE --uninstall qemu-aarch64 --install arm64
+.arm64:
+  tags:
+    - arm64
+  image: public.ecr.aws/docker/library/docker:29.1.3-cli
+  variables:
+    BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+  services:
+    - name: public.ecr.aws/docker/library/docker:29.1.3-dind
+      alias: public.ecr.aws-w6b6a9x1-docker
 
-build_image:
+.build_image:
   stage: build
   rules:
     - if: '$CI_PIPELINE_SOURCE == "external_pull_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
-  services:
-    - public.ecr.aws/w6b6a9x1/docker:19.03.12-dind
   before_script:
-    - *install_buildx
-    - *register_qemu
+    - apk add --no-cache aws-cli
   script:
     - aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
-    - docker buildx create --use --driver docker-container --driver-opt image=$BUILDKIT_IMAGE
-    - docker buildx build . --platform linux/amd64,linux/arm64 --provenance=false --sbom=false --push -t $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG
+    - docker build . -t $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG-$ARCH
+    - docker push $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG-$ARCH
+
+build_image:amd64:
+  extends: [.build_image, .amd64]
+  variables:
+    ARCH: amd64
+
+build_image:arm64:
+  extends: [.build_image, .arm64]
+  variables:
+    ARCH: arm64
 
 # Boot the image and render a page end-to-end. This is the test that matters
 # here: it catches Chromium/playwright version skew and a browser that fails to
 # launch under the container's seccomp profile, neither of which a unit test on
 # a ~200-line Flask app would find.
-test_image:
+.test_image:
   stage: test
   rules:
     - if: '$CI_PIPELINE_SOURCE == "external_pull_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
-  parallel:
-    matrix:
-      - ARCH: [amd64, arm64]
-  services:
-    - public.ecr.aws/w6b6a9x1/docker:19.03.12-dind
   before_script:
-    - *install_buildx
-    - *register_qemu
+    - apk add --no-cache aws-cli
   script:
     - aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
-    # Docker 19.03 has no `pull --platform` without an experimental daemon, so
-    # pull this architecture's manifest from the index by digest.
-    - 'DIGEST=$(docker buildx imagetools inspect $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG --format "{{range .Manifest.Manifests}}{{if eq .Platform.Architecture \"$ARCH\"}}{{.Digest}}{{end}}{{end}}")'
-    - test -n "$DIGEST"
-    - docker pull $ECR_REPO@$DIGEST
+    - docker pull $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG-$ARCH
     # Probed from INSIDE the container, with no published port. The job
     # container cannot reach the dind service by a guessable hostname -- the
     # alias is DOCKER_HOST's host (public.ecr.aws-w6b6a9x1-docker), not
     # `docker`, and curl exits 6 (could not resolve) on the latter. Using
     # `docker exec` sidesteps cross-container DNS and port publishing entirely.
     # python needs no installing: this is the Playwright *python* image.
-    - docker run -d --name mwr $ECR_REPO@$DIGEST
+    - docker run -d --name mwr $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG-$ARCH
     - docker exec mwr uname -m
     # Chromium launches at import, so readiness is seconds; poll rather than sleep.
-    - for i in $(seq 1 60); do docker exec mwr python -c "import urllib.request; urllib.request.urlopen('http://localhost:10000/healthz', timeout=2)" >/dev/null 2>&1 && break || sleep 2; done
+    - for i in $(seq 1 30); do docker exec mwr python -c "import urllib.request; urllib.request.urlopen('http://localhost:10000/healthz', timeout=2)" >/dev/null 2>&1 && break || sleep 2; done
     # urlopen raises on any non-2xx, so a 503 from a dead browser fails the job.
     - docker exec mwr python -c "import urllib.request; urllib.request.urlopen('http://localhost:10000/healthz', timeout=5)"
     - docker exec mwr python -c "import urllib.request; urllib.request.urlopen('http://localhost:10000/readyz', timeout=5)"
@@ -113,17 +109,41 @@ test_image:
     - docker logs mwr || true
     - docker rm -f mwr || true
 
+test_image:amd64:
+  extends: [.test_image, .amd64]
+  variables:
+    ARCH: amd64
+
+test_image:arm64:
+  extends: [.test_image, .arm64]
+  variables:
+    ARCH: arm64
+
+# Joins the tested per-architecture images into one manifest index.
+index_image:
+  extends: .arm64
+  stage: push
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "external_pull_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+  before_script:
+    - apk add --no-cache aws-cli
+  script:
+    - aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
+    - docker buildx imagetools create -t $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG-amd64 $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG-arm64
+
 push_image:
+  extends: .arm64
   stage: push
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-  services:
-    - public.ecr.aws/w6b6a9x1/docker:19.03.12-dind
   before_script:
-    - *install_buildx
+    - apk add --no-cache aws-cli
   script:
     - aws ecr get-login-password | docker login --username AWS --password-stdin $ECR_REGISTRY
     # develop-YYYY.MM.DD-<sha> is the tag the Harness CalVer gate deploys
     # (SafeGraphInc/helm-charts services/minwebrender).
     - CALVER_TAG=develop-$(date -u +%Y.%m.%d)-$CI_COMMIT_SHORT_SHA
-    - docker buildx imagetools create -t $ECR_REPO:$CALVER_TAG $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG
+    - docker buildx imagetools create -t $ECR_REPO:$CALVER_TAG $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG-amd64 $ECR_REPO:temporary-$CI_COMMIT_SHORT_SHA-$CI_COMMIT_REF_SLUG-arm64
