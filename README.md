@@ -49,7 +49,7 @@ Runs on the `emr-on-eks-v2-prod` EKS cluster, namespace `services`, built and
 shipped the same way as safegraph-agentic-research:
 
 ```
-GitLab CI (.gitlab-ci.yml)          Harness (minwebrender-pipeline, run by hand)
+Harness CI (minwebrender-ci)        Harness (minwebrender-pipeline)
 build -> test -> push to ECR   -->  helm release `minwebrender`
                                     (SafeGraphInc/helm-charts services/minwebrender)
 ```
